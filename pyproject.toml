@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-spec-protective"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[project.scripts]
+aegis-bench = "src.benchmark:main"
+
+[tool.setuptools.packages.find]
+include = ["src", "src.*"]
+
+[tool.setuptools.package-data]
+src = ["aegis_policy.json"]
