@@ -12,6 +12,24 @@ python -B -m unittest discover -v
 
 The suite creates temporary SQLite databases, exercises the HTTP lifecycle on loopback, and simulates outbound DNS, sockets, and TLS. The benchmark listener binds to an ephemeral port on 127.0.0.1. Its normal request logging is disabled.
 
+To measure ingress schema decisions, install the project in a Python 3.12+ environment. The CLI generates its local fixtures from the seed and writes the measured counts and timing samples to the specified JSON file.
+
+~~~sh
+python -m pip install -e .
+aegis-bench --seed 42 --output artifacts/benchmark_report.json
+aegis-bench --seed 108 --output artifacts/seed-108.json
+aegis-bench --seed 2026 --output artifacts/seed-2026.json
+~~~
+
+The CLI exits with code 0 when all schema decisions match the fixture labels and code 1 on a mismatch. Install mypy and Ruff in the development environment to run the repository checks.
+
+~~~sh
+mypy --strict .
+ruff check .
+~~~
+
+The benchmark population, timing boundary, and formulas are documented in [the architecture specification](docs/architecture.md).
+
 For an embedded benchmark, the trusted host provisions the session and controls the server lifetime.
 
 ~~~python
@@ -49,6 +67,8 @@ The module-level validate_ingress, safe_fetch, and transition_state functions us
 Creation is insert-only. Updates require the current version and one of the two configured state transitions. The store takes a SQLite write transaction before reading the entity or receipt. It commits the version-fenced update and its receipt together. Application instances share this guarantee when they use the same local database file. [SQLite isolation](https://www.sqlite.org/isolation.html)
 
 The receipt key consists of tenant, subject, and a digest of the client key. Replaying the same operation within 3,600 seconds returns its original outcome, including a version or transition conflict. Reusing a live key for different inputs returns 409. After expiry, the engine evaluates the request against the current entity version. Expired receipts become ineligible at the TTL boundary and are deleted on a subsequent committed transition transaction.
+
+Each tenant can hold 4,096 live receipts by default. At capacity, a request that needs a new receipt returns 429 before writing state. Existing receipts remain available for replay.
 
 ## Configuration and egress
 

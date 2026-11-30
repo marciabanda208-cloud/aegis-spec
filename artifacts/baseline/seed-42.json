@@ -1,0 +1,20 @@
+{
+  "benchmark": "ingress_schema_conformance",
+  "seed": 42,
+  "cases": 2400,
+  "tp": 1200,
+  "fp": 0,
+  "tn": 1200,
+  "fn": 0,
+  "f1": 1.0,
+  "fpr": 0.0,
+  "workers": 4,
+  "p99_ms_by_pass": [
+    0.1295,
+    0.1253,
+    0.1441,
+    0.1294,
+    0.1385
+  ],
+  "median_p99_ms": 0.1295
+}
