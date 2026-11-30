@@ -71,6 +71,17 @@ class IngressTests(unittest.TestCase):
         with self.assertRaisesRegex(Rejection, "payload_too_large"):
             self.gate.validate_ingress(b" " * 16385, "create.json")
 
+    def test_depth_counts_containers_outside_strings(self) -> None:
+        label = ('[{}]' + chr(34) + chr(92)) * 32
+        payload = json.dumps({"items": [{"label": label, "active": False}]}).encode()
+        self.gate.max_depth = 3
+        self.gate.validate_ingress(payload, "nested.json")
+        self.gate.max_depth = 2
+        with self.assertRaisesRegex(Rejection, "invalid_payload"):
+            self.gate.validate_ingress(payload, "nested.json")
+        with self.assertRaises(Rejection):
+            self.gate.validate_ingress(b'{"items":"[[[[[[[[[[', "nested.json")
+
     def test_forms_reject_duplicate_unknown_malformed_and_mistyped_fields(self) -> None:
         for raw in (b"entity_id=a&entity_id=b", b"tenant=x", b"entity_id=%FF", b"entity_id=%G0",
                     b"entity_id", b"entity_id%5Bx%5D=a"):

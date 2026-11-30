@@ -53,25 +53,28 @@ def _unique_object(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+_JSON_TOKEN = re.compile(r'["{}\[\]]')
+_STRING_TAIL = re.compile(r'(?:[^"\\]++|\\[\s\S])*+"')
+
+
 def _check_json_depth(text: str, maximum: int) -> None:
-    """Bound container depth before giving the text to the recursive JSON decoder."""
-    depth = 0
-    quoted = escaped = False
-    for char in text:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
+    """Count containers before recursive decoding. String contents cannot increase depth."""
+    if text.count("[") + text.count("{") <= maximum:
+        return
+    depth = position = 0
+    while token := _JSON_TOKEN.search(text, position):
+        position = token.end()
+        char = token[0]
+        if char == '"':
+            quoted = _STRING_TAIL.match(text, position)
+            if quoted is None:
+                _invalid()
+            position = quoted.end()
         elif char in "[{":
             depth += 1
             if depth > maximum:
                 _invalid()
-        elif char in "]}":
+        else:
             depth -= 1
             if depth < 0:
                 _invalid()
@@ -85,6 +88,10 @@ def _compile_schema(shape: SchemaSpec) -> Shape:
     if isinstance(shape, str) and shape in ("string", "integer", "boolean", "number", "null"):
         return shape
     raise ValueError("Unsupported payload schema")
+
+
+_SCALAR_TYPES = {"string": (str,), "integer": (int,), "number": (int, float),
+               "boolean": (bool,), "null": (type(None),)}
 
 
 def _fields(value: object, shape: Mapping[str, Shape], form: bool) -> Mapping[str, object]:
@@ -105,9 +112,7 @@ def _typed(value: object, shape: Shape, form: bool) -> object:
         if not isinstance(value, str) or not re.fullmatch(r"[-+.0-9eE]+|true|false|null", value):
             _invalid()
         value = json.loads(value)
-    allowed = {"string": (str,), "integer": (int,), "number": (int, float),
-               "boolean": (bool,), "null": (type(None),)}
-    if type(value) not in allowed[shape] or (type(value) is float and not math.isfinite(value)):
+    if type(value) not in _SCALAR_TYPES[shape] or (type(value) is float and not math.isfinite(value)):
         _invalid()
     if isinstance(value, str):
         value.encode("utf-8")  # Reject unpaired surrogate escapes.
