@@ -1,17 +1,28 @@
 """WSGI entry point. The trusted host constructs the app and provisions bearer sessions."""
 
+from __future__ import annotations
+
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import asdict
 from http import HTTPStatus
 from pathlib import Path
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from typing import TYPE_CHECKING
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIEnvironment
 
 from .architecture.boundary_controls import BoundaryControls, validate_ingress
-from .architecture.state_guard import ENTITY_ID, StateGuard, transition_state
+from .architecture.state_guard import (
+    ENTITY_ID,
+    StateGuard,
+    TransitionResult,
+    transition_state,
+)
 from .runtime import Rejection, Request, bind_request, read_policy
 from .security.aegis_guard import SessionGuard
-
 
 _ROUTES = (
     ("POST", re.compile(r"/entities"), "entity.create", "create"),
@@ -22,7 +33,7 @@ _ROUTES = (
 _MEDIA = {"application/json": "json", "application/x-www-form-urlencoded": "form"}
 
 
-def _payload(environ, schema, limit):
+def _payload(environ: WSGIEnvironment, schema: str, limit: int) -> Mapping[str, object]:
     # The host supplies decoded HTTP framing via WSGI. Reject ambiguous or unsupported framing.
     if environ.get("HTTP_TRANSFER_ENCODING") or environ.get("HTTP_CONTENT_ENCODING", "identity") != "identity":
         raise Rejection(400, "unsupported_encoding")
@@ -43,7 +54,7 @@ def _payload(environ, schema, limit):
 
 
 class AegisApplication:
-    def __init__(self, database, policy_path=None):
+    def __init__(self, database: str | Path, policy_path: str | Path | None = None) -> None:
         if not database or str(database) == ":memory:":
             raise ValueError("A shared local SQLite file is required")
         path = Path(database).resolve()
@@ -52,7 +63,7 @@ class AegisApplication:
         self.sessions = SessionGuard(path, policy["aegis_guard"])
         self.states = StateGuard(path, policy["state_guard"])
 
-    def dispatch(self, environ):
+    def dispatch(self, environ: WSGIEnvironment) -> tuple[int, TransitionResult]:
         path = environ.get("PATH_INFO", "")
         for method, pattern, scope, schema in _ROUTES:
             match = pattern.fullmatch(path)
@@ -68,12 +79,15 @@ class AegisApplication:
                 dto = _payload(environ, schema, self.boundaries.max_bytes)
                 if scope == "entity.create":
                     return 201, self.states.create(identity, dto["entity_id"])
-                result = transition_state(match["entity_id"], dto["expected_version"],
-                                          dto["next_state"], environ.get("HTTP_IDEMPOTENCY_KEY"))
+                version, state = dto["expected_version"], dto["next_state"]
+                if type(version) is not int or not isinstance(state, str):
+                    raise Rejection(400, "invalid_payload")
+                result = transition_state(match["entity_id"], version, state,
+                                          environ.get("HTTP_IDEMPOTENCY_KEY", ""))
                 return 200, result
         raise Rejection(404, "route_not_found")
 
-    def __call__(self, environ, start_response):
+    def __call__(self, environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
         try:
             status, result = self.dispatch(environ)
             data = asdict(result)
@@ -89,11 +103,11 @@ class AegisApplication:
 
 
 class _BenchmarkHandler(WSGIRequestHandler):
-    def log_request(self, code="-", size="-"):
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         # Benchmark inputs may contain identifiers in paths or query strings.
         return
 
 
-def open_local_benchmark(app: AegisApplication):
+def open_local_benchmark(app: AegisApplication) -> WSGIServer:
     """Return a caller-managed WSGI server on an ephemeral IPv4 loopback port."""
     return make_server("127.0.0.1", 0, app, handler_class=_BenchmarkHandler)

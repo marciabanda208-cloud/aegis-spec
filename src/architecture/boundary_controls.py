@@ -9,19 +9,29 @@ import socket
 import ssl
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from threading import Lock
 from types import MappingProxyType
+from typing import Never
 from urllib.parse import parse_qsl, urlsplit
 
-from ..runtime import Rejection, current_request, positive_integer
+from ..runtime import (
+    BoundaryPolicy,
+    Rejection,
+    SchemaSpec,
+    current_request,
+    positive_integer,
+)
+
+type Shape = str | Mapping[str, Shape] | tuple[Shape]
+type Destination = tuple[socket.AddressFamily, tuple[str, int] | tuple[str, int, int, int]]
 
 
 @dataclass(frozen=True, slots=True)
 class ValidatedDTO:
     schema_id: str
-    fields: Mapping
+    fields: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,11 +40,11 @@ class BrokerResponse:
     body: bytes
 
 
-def _invalid():
+def _invalid() -> Never:
     raise Rejection(400, "invalid_payload")
 
 
-def _unique_object(pairs):
+def _unique_object(pairs: Iterable[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -43,7 +53,7 @@ def _unique_object(pairs):
     return result
 
 
-def _check_json_depth(text, maximum):
+def _check_json_depth(text: str, maximum: int) -> None:
     """Bound container depth before giving the text to the recursive JSON decoder."""
     depth = 0
     quoted = escaped = False
@@ -67,28 +77,32 @@ def _check_json_depth(text, maximum):
                 _invalid()
 
 
-def _compile_schema(shape):
+def _compile_schema(shape: SchemaSpec) -> Shape:
     if isinstance(shape, dict):
         return MappingProxyType({key: _compile_schema(child) for key, child in shape.items()})
     if isinstance(shape, list) and len(shape) == 1:
         return (_compile_schema(shape[0]),)
-    if shape in ("string", "integer", "boolean", "number", "null"):
+    if isinstance(shape, str) and shape in ("string", "integer", "boolean", "number", "null"):
         return shape
     raise ValueError("Unsupported payload schema")
 
 
-def _typed(value, shape, form=False):
+def _fields(value: object, shape: Mapping[str, Shape], form: bool) -> Mapping[str, object]:
+    if type(value) is not dict or value.keys() != shape.keys():
+        _invalid()
+    return MappingProxyType({k: _typed(value[k], s, form) for k, s in shape.items()})
+
+
+def _typed(value: object, shape: Shape, form: bool) -> object:
     if isinstance(shape, Mapping):
-        if type(value) is not dict or value.keys() != shape.keys():
-            _invalid()
-        return MappingProxyType({k: _typed(value[k], s, form) for k, s in shape.items()})
+        return _fields(value, shape, form)
     if isinstance(shape, tuple):
         if type(value) is not list:
             _invalid()
-        return tuple(_typed(item, shape[0]) for item in value)
+        return tuple(_typed(item, shape[0], form) for item in value)
     if form and shape != "string":
         # Forms have no native scalar types. Accept only a JSON scalar of the declared type.
-        if not re.fullmatch(r"[-+.0-9eE]+|true|false|null", value):
+        if not isinstance(value, str) or not re.fullmatch(r"[-+.0-9eE]+|true|false|null", value):
             _invalid()
         value = json.loads(value)
     allowed = {"string": (str,), "integer": (int,), "number": (int, float),
@@ -107,7 +121,7 @@ _SPECIAL_V6 = tuple(map(ipaddress.ip_network, ("2001::/23", "2002::/16", "3fff::
 _SPECIAL_V4 = tuple(map(ipaddress.ip_network, ("192.0.0.0/24", "192.88.99.0/24")))
 
 
-def _public_address(address):
+def _public_address(address: str) -> bool:
     ip = ipaddress.ip_address(address)
     if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
         return False
@@ -117,27 +131,33 @@ def _public_address(address):
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, host, destination, timeout, tls):
+    def __init__(self, host: str, destination: Destination, timeout: int, tls: ssl.SSLContext) -> None:
         super().__init__(host, port=443, timeout=timeout, context=tls)
         self.destination = destination
+        self.tls = tls
+        self.socket_timeout = timeout
 
-    def connect(self):
+    def connect(self) -> None:
         family, sockaddr = self.destination
         with socket.socket(family, socket.SOCK_STREAM) as raw:
-            raw.settimeout(self.timeout)
+            raw.settimeout(self.socket_timeout)
             raw.connect(sockaddr)
             # wrap_socket transfers the descriptor; verify the DNS hostname, not the numeric address.
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            self.sock = self.tls.wrap_socket(raw, server_hostname=self.host)
 
 
 class BoundaryControls:
-    def __init__(self, config):
+    def __init__(self, config: BoundaryPolicy) -> None:
         ingress = config["nested_payload"]
         self.max_bytes = positive_integer(ingress["max_bytes"], "max_bytes")
         self.max_depth = positive_integer(ingress["max_depth"], "max_depth")
-        self.schemas = MappingProxyType({k: _compile_schema(v) for k, v in ingress["schemas"].items()})
-        if not all(isinstance(s, Mapping) for s in self.schemas.values()):
-            raise ValueError("Root schemas must be objects")
+        schemas: dict[str, Mapping[str, Shape]] = {}
+        for key, spec in ingress["schemas"].items():
+            compiled = _compile_schema(spec)
+            if not isinstance(compiled, Mapping):
+                raise TypeError("Root schemas must be objects")
+            schemas[key] = compiled
+        self.schemas = MappingProxyType(schemas)
         egress = config["endpoint_target"]
         profiles = {}
         for name, hosts in egress["profiles"].items():
@@ -150,7 +170,7 @@ class BoundaryControls:
         self.concurrent_limit = positive_integer(egress["max_concurrent"], "max_concurrent")
         self.rate_limit = positive_integer(egress["max_requests_per_minute"], "max_requests_per_minute")
         self._lock = Lock()
-        self._starts = deque()
+        self._starts: deque[float] = deque()
         self._active = 0
         self._tls = ssl.create_default_context()
 
@@ -174,11 +194,11 @@ class BoundaryControls:
                 pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True,
                                   errors="strict", max_num_fields=len(shape))
                 value = _unique_object(pairs)
-            return ValidatedDTO(schema_id, _typed(value, shape, encoding == "form"))
+            return ValidatedDTO(schema_id, _fields(value, shape, encoding == "form"))
         except (ValueError, RecursionError):
             raise Rejection(400, "invalid_payload") from None
 
-    def _admit_fetch(self):
+    def _admit_fetch(self) -> None:
         with self._lock:
             now = time.monotonic()
             while self._starts and self._starts[0] <= now - 60:
@@ -198,7 +218,7 @@ class BoundaryControls:
             host = url.hostname
         except ValueError:
             raise Rejection(403, "egress_denied") from None
-        if (url.scheme != "https" or host not in hosts
+        if (url.scheme != "https" or host is None or host not in hosts
                 or url.netloc.lower() not in (host, f"{host}:443")):
             raise Rejection(403, "egress_denied")
 
@@ -211,7 +231,10 @@ class BoundaryControls:
                 if (family not in (socket.AF_INET, socket.AF_INET6) or sockaddr[1] != 443
                         or "%" in sockaddr[0] or not _public_address(sockaddr[0])):
                     raise Rejection(403, "egress_denied")
-                destinations.append((family, sockaddr))
+                address = sockaddr[0]
+                if not isinstance(address, str):
+                    raise Rejection(403, "egress_denied")
+                destinations.append((family, (address, 443)))
             if not destinations:
                 raise Rejection(502, "egress_unavailable")
             connection = _PinnedHTTPS(host, destinations[0], self.timeout, self._tls)
@@ -221,6 +244,11 @@ class BoundaryControls:
                 with connection.getresponse() as response:
                     if 300 <= response.status < 400:
                         raise Rejection(403, "egress_redirect_denied")
+                    transfer = response.headers.get_all("Transfer-Encoding", [])
+                    lengths = response.headers.get_all("Content-Length", [])
+                    if ((transfer and (len(transfer) != 1 or transfer[0].lower() != "chunked" or lengths))
+                            or len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]+", lengths[0]))):
+                        raise Rejection(502, "egress_ambiguous_framing")
                     length = response.length
                     if length is not None and length > self.max_response:
                         raise Rejection(502, "egress_response_too_large")

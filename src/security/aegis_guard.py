@@ -5,22 +5,24 @@ import json
 import re
 import secrets
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import Path
 
-from ..runtime import Rejection, positive_integer, transaction
+from ..runtime import AccessPolicy, Rejection, positive_integer, transaction
 
 
 @dataclass(frozen=True, slots=True)
 class SecurityContext:
     subject_id: str
     tenant_id: str
-    capabilities: frozenset[str]
+    capabilities: AbstractSet[str]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if any(type(v) is not str or not v.strip() for v in (self.subject_id, self.tenant_id)):
             raise ValueError("A subject and tenant are required")
         if isinstance(self.capabilities, str):
-            raise ValueError("Expected a collection of capabilities")
+            raise TypeError("Expected a collection of capabilities")
         scopes = frozenset(self.capabilities)
         if any(type(s) is not str or not s.strip() for s in scopes):
             raise ValueError("Invalid capability")
@@ -31,7 +33,7 @@ class SecurityContext:
 class PolicyDecision:
     allowed: bool
 
-    def require(self):
+    def require(self) -> None:
         if not self.allowed:
             raise Rejection(403, "capability_denied")
 
@@ -42,12 +44,12 @@ def enforce_policy(request_ctx: SecurityContext, required_scope: str) -> PolicyD
     return PolicyDecision(allowed)
 
 
-def _digest(token):
+def _digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
 class SessionGuard:
-    def __init__(self, database, policy):
+    def __init__(self, database: Path, policy: AccessPolicy) -> None:
         if (policy.get("policy_mode") != "strict_deny" or policy.get("tenant_isolation") is not True
                 or policy.get("token_binding") != "opaque_server_session"):
             raise ValueError("Unsupported access policy")
@@ -69,12 +71,12 @@ class SessionGuard:
                 json.dumps(sorted(identity.capabilities)), now + ttl_seconds))
         return token
 
-    def revoke(self, token: str):
+    def revoke(self, token: str) -> None:
         with transaction(self.database, write=True) as conn:
             conn.execute("DELETE FROM sessions WHERE digest = ?", (_digest(token),))
 
-    def authorize(self, authorization: str, required_scope: str) -> SecurityContext:
-        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", authorization or "", re.I | re.ASCII)
+    def authorize(self, authorization: str | None, required_scope: str) -> SecurityContext:
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", authorization or "", re.IGNORECASE | re.ASCII)
         if not match:
             raise Rejection(401, "invalid_session")
         with transaction(self.database) as conn:

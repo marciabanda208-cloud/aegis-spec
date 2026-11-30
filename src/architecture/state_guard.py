@@ -2,12 +2,19 @@
 
 import hashlib
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
-from ..runtime import Rejection, current_request, positive_integer, transaction
-from ..security.aegis_guard import enforce_policy
-
+from ..runtime import (
+    Rejection,
+    StatePolicy,
+    current_request,
+    positive_integer,
+    transaction,
+)
+from ..security.aegis_guard import SecurityContext, enforce_policy
 
 ENTITY_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 _KEY = re.compile(r"[a-zA-Z0-9._~-]{1,128}")
@@ -21,12 +28,13 @@ class TransitionResult:
     state: str
 
 
-def _entity_id(value):
+def _entity_id(value: object) -> str:
     if type(value) is not str or not ENTITY_ID.fullmatch(value):
         raise Rejection(400, "invalid_entity_id")
+    return value
 
 
-def _owned(conn, tenant, entity_id):
+def _owned(conn: sqlite3.Connection, tenant: str, entity_id: str) -> TransitionResult:
     row = conn.execute(
         "SELECT version, state FROM entities WHERE tenant = ? AND entity_id = ?", (tenant, entity_id)
     ).fetchone()
@@ -36,9 +44,10 @@ def _owned(conn, tenant, entity_id):
 
 
 class StateGuard:
-    def __init__(self, database, policy):
+    def __init__(self, database: Path, policy: StatePolicy) -> None:
         self.database = database
         self.ttl = positive_integer(policy["idempotency_ttl_seconds"], "idempotency TTL")
+        self.receipt_limit = positive_integer(policy.get("max_receipts_per_tenant", 4096), "receipt limit")
         self.edges = frozenset(policy["allowed_transitions"])
         if self.edges != _EDGES:
             raise ValueError("Unsupported transition policy")
@@ -53,9 +62,9 @@ class StateGuard:
                 expires_at REAL NOT NULL, PRIMARY KEY (tenant, subject, key_digest))""")
             conn.execute("CREATE INDEX IF NOT EXISTS receipt_expiry ON receipts(expires_at)")
 
-    def create(self, identity, entity_id):
+    def create(self, identity: SecurityContext, entity_id: object) -> TransitionResult:
         enforce_policy(identity, "entity.create").require()
-        _entity_id(entity_id)
+        entity_id = _entity_id(entity_id)
         with transaction(self.database, write=True) as conn:
             inserted = conn.execute("""INSERT INTO entities VALUES (?, ?, 0, 'PENDING')
                 ON CONFLICT(tenant, entity_id) DO NOTHING""", (identity.tenant_id, entity_id))
@@ -63,15 +72,16 @@ class StateGuard:
                 raise Rejection(409, "entity_exists")
         return TransitionResult(entity_id, 0, "PENDING")
 
-    def read(self, identity, entity_id):
+    def read(self, identity: SecurityContext, entity_id: str) -> TransitionResult:
         enforce_policy(identity, "entity.read").require()
-        _entity_id(entity_id)
+        entity_id = _entity_id(entity_id)
         with transaction(self.database) as conn:
             return _owned(conn, identity.tenant_id, entity_id)
 
-    def transition(self, identity, entity_id, expected_version, next_state, idempotency_key):
+    def transition(self, identity: SecurityContext, entity_id: str, expected_version: object,
+                   next_state: object, idempotency_key: object) -> TransitionResult:
         enforce_policy(identity, "entity.transition").require()
-        _entity_id(entity_id)
+        entity_id = _entity_id(entity_id)
         if type(expected_version) is not int or not 0 <= expected_version < 2**63 - 1:
             raise Rejection(400, "invalid_version")
         if type(next_state) is not str or next_state not in ("PENDING", "VERIFIED", "SETTLED"):
@@ -93,6 +103,10 @@ class StateGuard:
                 error = receipt["error"]
                 result = TransitionResult(entity_id, receipt["result_version"], receipt["result_state"])
             else:
+                full = conn.execute("""SELECT 1 FROM receipts WHERE tenant = ?
+                    LIMIT 1 OFFSET ?""", (identity.tenant_id, self.receipt_limit - 1)).fetchone()
+                if full:
+                    raise Rejection(429, "tenant_receipt_limit")
                 result = current
                 if current.version != expected_version:
                     error = "version_conflict"
