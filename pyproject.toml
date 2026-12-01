@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,14 @@ name = "aegis-spec-protective"
 version = "0.1.0"
 description = "Tenant isolation, egress controls, and idempotent state transitions for Python WSGI services"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["wsgi", "multi-tenant", "security", "sqlite", "idempotency"]
 requires-python = ">=3.12"
+
+[project.urls]
+Repository = "https://github.com/marciabanda208-cloud/aegis-spec"
+Issues = "https://github.com/marciabanda208-cloud/aegis-spec/issues"
 
 [project.scripts]
 aegis-bench = "src.benchmark:main"

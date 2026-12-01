@@ -1,6 +1,8 @@
 # Aegis-Spec
 
-[English](README.md) · [架构与测量方法](docs/architecture.md) · [接入指南](docs/integration.md)
+[![自动检查](https://github.com/marciabanda208-cloud/aegis-spec/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/marciabanda208-cloud/aegis-spec/actions/workflows/checks.yml)
+
+[English](README.md) · [架构与测量方法](docs/architecture.md) · [接入指南](docs/integration.md) · [MIT 许可证](LICENSE)
 
 Aegis-Spec 是一个多租户 Python Web 服务的安全参考实现。你可以沿着一次请求，从会话令牌找到它有权访问的 SQLite 记录，再用测试观察两个客户端同时修改这条记录时会发生什么。
 

@@ -1,6 +1,8 @@
 # Aegis-Spec
 
-[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Integration guide](docs/integration.md)
+[![Checks](https://github.com/marciabanda208-cloud/aegis-spec/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/marciabanda208-cloud/aegis-spec/actions/workflows/checks.yml)
+
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Integration guide](docs/integration.md) · [MIT license](LICENSE)
 
 A small Python reference implementation for multi-tenant web services. Follow a request from its bearer token to a tenant-owned SQLite row, then see what happens when two clients try to advance that row at the same version.
 
