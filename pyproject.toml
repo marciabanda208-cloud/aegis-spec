@@ -5,6 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aegis-spec-protective"
 version = "0.1.0"
+description = "Tenant isolation, egress controls, and idempotent state transitions for Python WSGI services"
+readme = "README.md"
+keywords = ["wsgi", "multi-tenant", "security", "sqlite", "idempotency"]
 requires-python = ">=3.12"
 
 [project.scripts]

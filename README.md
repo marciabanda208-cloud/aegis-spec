@@ -1,79 +1,39 @@
-# Aegis-Spec protective suite
+# Aegis-Spec
 
-The WSGI application authenticates the bearer session and checks the route capability before reading the body. It selects the payload schema from the route and media type. Each entity operation checks its capability and uses the authenticated tenant in its database lookup or write.
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Integration guide](docs/integration.md)
 
-## Running the benchmark
+A small Python reference implementation for multi-tenant web services. Follow a request from its bearer token to a tenant-owned SQLite row, then see what happens when two clients try to advance that row at the same version.
 
-Run the tests from the repository root with Python 3.12 or later.
+**Python 3.12+ · Standard-library runtime · Offline benchmark**
 
-~~~sh
-python -B -m unittest discover -v
-~~~
+## Try it locally
 
-The suite creates temporary SQLite databases, exercises the HTTP lifecycle on loopback, and simulates outbound DNS, sockets, and TLS. The benchmark listener binds to an ephemeral port on 127.0.0.1. Its normal request logging is disabled.
+From the repository root, run the tests and generate your own ingress report. The test suite creates temporary databases. The benchmark needs no accounts, credentials, or external targets.
 
-To measure ingress schema decisions, install the project in a Python 3.12+ environment. The CLI generates its local fixtures from the seed and writes the measured counts and timing samples to the specified JSON file.
-
-~~~sh
+```sh
+python -m unittest discover -v
 python -m pip install -e .
-aegis-bench --seed 42 --output artifacts/benchmark_report.json
-aegis-bench --seed 108 --output artifacts/seed-108.json
-aegis-bench --seed 2026 --output artifacts/seed-2026.json
-~~~
+aegis-bench --seed 42 --output local-report.json
+```
 
-The CLI exits with code 0 when all schema decisions match the fixture labels and code 1 on a mismatch. Install mypy and Ruff in the development environment to run the repository checks.
+The report contains the confusion matrix and five P99 samples. Exit code `0` means every decision agreed with its fixture label.
 
-~~~sh
-mypy --strict .
-ruff check .
-~~~
+## What the code enforces
 
-The benchmark population, timing boundary, and formulas are documented in [the architecture specification](docs/architecture.md).
+| When | Guarantee | Implementation |
+|---|---|---|
+| A request arrives | Its session binds a subject, tenant, and capabilities. The route checks its capability before reading the body. | [Access middleware](src/security/aegis_guard.py) |
+| A handler reads input or calls an upstream | JSON and form fields must match their schema. Outbound HTTPS uses explicit hostname profiles, checks every DNS answer, and connects to a vetted address. | [Boundary controls](src/architecture/boundary_controls.py) |
+| Clients race or retry | A tenant-scoped version check, state change, and idempotency receipt commit in one transaction. Replaying the same key returns the recorded outcome. | [State engine](src/architecture/state_guard.py) |
 
-For an embedded benchmark, the trusted host provisions the session and controls the server lifetime.
+For a concrete example, an entity starts at `PENDING`, version `0`. Two clients submit `VERIFIED` with version `0` and different keys. One advances the entity to version `1` and the other receives HTTP 409. Retry the winning key and the server returns the original success. [Read the concurrency test](tests/test_application.py).
 
-~~~python
-from pathlib import Path
-from tempfile import TemporaryDirectory
+## What the benchmark measures
 
-from src.application import AegisApplication, open_local_benchmark
-from src.security.aegis_guard import SecurityContext
+Each seed generates 1,200 valid and 1,200 invalid nested JSON fixtures. Across seeds 42, 108, and 2026, the ingress gate matched every expected decision. For seed 42, the median of five P99 validation times fell from **0.1295 ms to 0.0628 ms** on the recorded machine. HTTP, storage, queueing, and vulnerability detection are outside this measurement. [Method and baseline](docs/architecture.md) · [Recorded result](artifacts/benchmark_report.json)
 
-with TemporaryDirectory() as directory:
-    app = AegisApplication(Path(directory) / "benchmark.sqlite3")
-    actor = SecurityContext("researcher", "tenant-a", {"entity.create", "entity.read", "entity.transition"})
-    token = app.sessions.issue(actor, ttl_seconds=300)
-    with open_local_benchmark(app) as server:
-        # A local client can use server.server_address and the issued bearer token.
-        server.serve_forever()
-~~~
+## Using the reference
 
-## Request contract
+The benchmark HTTP server binds to loopback. Outbound profiles start empty. State and session sharing require a common local SQLite file, and each application instance has its own egress budget. The integration guide covers policy configuration, request formats, session provisioning, and retry behavior. [Integration guide](docs/integration.md) · [Default policy](src/aegis_policy.json)
 
-| Method and route | Required capability | Input | Success |
-|---|---|---|---|
-| POST /entities | entity.create | entity_id | 201 with PENDING at version 0 |
-| GET /entities/{id} | entity.read | Empty body | 200 with the committed state and version |
-| POST /entities/{id}/transitions | entity.transition | expected_version, next_state, and an Idempotency-Key header | 200 with the result of that operation |
-
-The Authorization header carries a bearer token. Its stored digest resolves to a subject, tenant, capabilities, and expiry. The host can revoke it with app.sessions.revoke(token). Clients cannot supply ownership or permissions through entity payloads. An entity ID may exist independently in multiple tenants. An inaccessible or missing entity returns the same 404 response.
-
-The body gate requires a declared length and accepts UTF-8 JSON objects and URL-encoded forms. It rejects unsupported media types, duplicate fields, missing or extra keys, excess nesting, and oversized bodies. Every configured object field is required. Nested objects and arrays are supported in JSON. Forms use flat fields with schema-checked scalar types. The returned DTO contains read-only mappings and tuples.
-
-The module-level validate_ingress, safe_fetch, and transition_state functions use the active authenticated request. A trusted host can also call the configured BoundaryControls instance directly. Egress profiles and schema IDs are host-selected. The HTTP routes expose no general-purpose fetch endpoint.
-
-## State and retry contract
-
-Creation is insert-only. Updates require the current version and one of the two configured state transitions. The store takes a SQLite write transaction before reading the entity or receipt. It commits the version-fenced update and its receipt together. Application instances share this guarantee when they use the same local database file. [SQLite isolation](https://www.sqlite.org/isolation.html)
-
-The receipt key consists of tenant, subject, and a digest of the client key. Replaying the same operation within 3,600 seconds returns its original outcome, including a version or transition conflict. Reusing a live key for different inputs returns 409. After expiry, the engine evaluates the request against the current entity version. Expired receipts become ineligible at the TTL boundary and are deleted on a subsequent committed transition transaction.
-
-Each tenant can hold 4,096 live receipts by default. At capacity, a request that needs a new receipt returns 429 before writing state. Existing receipts remain available for replay.
-
-## Configuration and egress
-
-The bundled policy is in src/aegis_policy.json. Supply a different policy file through the policy_path argument to AegisApplication. The default body limit is 16 KiB with eight levels of nesting. Outbound profiles start empty. Each configured profile maps a name to an array of exact lowercase DNS names.
-
-The broker permits HTTPS GET on port 443. It checks every returned address before connecting directly to one approved numeric address. TLS verifies the original hostname. Redirects end the request. Responses are capped at 256 KiB. Each broker instance admits up to four concurrent fetches and 30 starts per rolling minute across all profiles. The five-second socket timeout applies to individual socket operations. DNS uses the host resolver.
-
-The loopback listener is for local evaluation. The state and session guarantees cover workers sharing a local SQLite file. Egress quotas are per application instance. The suite's outbound checks use simulated peers, so deployment DNS, routing, and TLS still require environment-specific verification.
+Contributions are welcome. For a boundary or concurrency change, include a regression test that shows the expected behavior. For a performance change, include the seed, Python version, and both measurement runs.
